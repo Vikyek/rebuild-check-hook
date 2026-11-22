@@ -135,10 +135,9 @@ orphans=$(pacman -Qtdq 2>/dev/null || true)
 # 4. Check if there are packages that need rebuilding (either queued in anneal or detected by checkrebuild)
 num_packages=0
 if command -v anneal >/dev/null 2>&1; then
-    if anneal list 2>/dev/null | grep -q "package(s) in queue"; then
-        queue_summary=$(anneal list 2>/dev/null | tail -n 1)
-        num_packages=$(echo "$queue_summary" | grep -oP '\d+' || echo "0")
-    fi
+    anneal_out=$(anneal list 2>&1 || true)
+    num_packages=$(printf '%s\n' "$anneal_out" | grep -oP '\d+(?= package\(s\) in queue)' | tail -n 1 || echo "0")
+    : "${num_packages:=0}"
 fi
 
 if [[ "$DRY_RUN" == true ]]; then

@@ -1,6 +1,6 @@
 pkgname=rebuild-check-hook
 pkgver=1.0.0
-pkgrel=8
+pkgrel=9
 pkgdesc="Pacman hook to consolidate anneal and rebuild-detector outputs and trigger rebuilds"
 arch=('any')
 url="https://github.com/Vikyek/rebuild-check-hook"
@@ -12,7 +12,7 @@ source=(
     "rebuild-check.hook"
     "rebuild-check.1"
 )
-sha256sums=('85bcb351363907cc8af55db89f29e6646c8bc15900cb1636b623ec812f111507'
+sha256sums=('6a102e79d3b5ef56bb6aa715fac06fbc4a23e4ae7045dadb2fb9931c48d69184'
             'd3e3cef223f8f056aa13d24c77b509111e036f1da57af1ac107583b4c5639da4'
             '2fc2508aab83c7f135cc299ba6068c6f86e3f4b7182f0d590113058b7600aafa')
 
