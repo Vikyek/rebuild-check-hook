@@ -75,6 +75,9 @@ You can also run the rebuild checker manually from the command line:
 # Run manual rebuild detection
 rebuild-check
 
+# Preview privilege drop and rebuild candidates without executing
+sudo rebuild-check --dry-run
+
 # Run with paru wrapper
 paru-wrapper -Syu
 ```

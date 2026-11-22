@@ -3,12 +3,18 @@
 rebuild-check \- Consolidates rebuild-detector and anneal hooks to trigger package rebuilds
 .SH SYNOPSIS
 .B rebuild-check
+[\fB\-\-dry\-run\fR|\fB\-n\fR]
 [\fIPACKAGES\fR...]
 .SH DESCRIPTION
 .B rebuild-check
 is an automated utility and libalpm post-transaction hook for Arch Linux.
 It inspects updated shared libraries and binaries, queries \fBrebuild-detector\fR and \fBanneal\fR, and marks or rebuilds dependent AUR/custom packages against newly installed libraries.
+When invoked as root (for example from a pacman hook or \fBsudo\fR), it drops privileges to the non-root build user before invoking the AUR helper.
 .SH OPTIONS
+.TP
+.B \-\-dry\-run, \-n
+Report detected rebuild candidates, orphans, and resolved non-root build user without modifying the queue, removing packages, or launching background rebuilds.
+.PP
 Accepts package names via standard input or arguments when invoked during pacman/paru post-transaction processing.
 .SH SEE ALSO
 .BR checkrebuild (1),

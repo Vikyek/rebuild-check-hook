@@ -1,5 +1,103 @@
 #!/bin/bash
 
+DRY_RUN=false
+PASSTHROUGH_ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run|-n)
+            DRY_RUN=true
+            ;;
+        *)
+            PASSTHROUGH_ARGS+=("$arg")
+            ;;
+    esac
+done
+set -- "${PASSTHROUGH_ARGS[@]}"
+
+resolve_build_user() {
+    local candidate=""
+
+    for candidate in "${REBUILD_CHECK_USER:-}" "${SUDO_USER:-}"; do
+        if [[ -n "$candidate" && "$candidate" != "root" ]] && id -u "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+
+    if [[ -n "${PKEXEC_UID:-}" ]]; then
+        candidate=$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true)
+        if [[ -n "$candidate" && "$candidate" != "root" ]] && id -u "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    if [[ -f /var/lib/anneal/anneal.db ]]; then
+        candidate=$(stat -c '%U' /var/lib/anneal/anneal.db 2>/dev/null || true)
+        if [[ -n "$candidate" && "$candidate" != "root" && "$candidate" != "UNKNOWN" ]] && id -u "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    if command -v loginctl >/dev/null 2>&1; then
+        candidate=$(loginctl list-users --no-legend 2>/dev/null | awk '$1 >= 1000 && $3 == "active" { print $2; exit }')
+        if [[ -z "$candidate" ]]; then
+            candidate=$(loginctl list-users --no-legend 2>/dev/null | awk '$1 >= 1000 { print $2; exit }')
+        fi
+        if [[ -n "$candidate" && "$candidate" != "root" ]] && id -u "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    candidate=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ && $6 != "" { print $1; exit }')
+    if [[ -n "$candidate" && "$candidate" != "root" ]] && id -u "$candidate" >/dev/null 2>&1; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+
+    return 1
+}
+
+build_anneal_helper_cmd() {
+    local build_user="$1"
+    local configured_helper=""
+    local helper_invocation=""
+
+    configured_helper=$(anneal config 2>/dev/null | awk -F ' *= *' '$1 == "helper" && $0 !~ /^[[:space:]]*#/ { print $2 }' | tail -n 1 || true)
+
+    if [[ -z "$configured_helper" ]]; then
+        local h
+        for h in paru yay pikaur aura trizen; do
+            if command -v "$h" >/dev/null 2>&1; then
+                configured_helper="$h"
+                break
+            fi
+        done
+    fi
+
+    case "$configured_helper" in
+        aura)
+            helper_invocation="aura -A --rebuild"
+            ;;
+        paru|yay|pikaur|trizen)
+            helper_invocation="${configured_helper} -S --rebuild"
+            ;;
+        "")
+            return 1
+            ;;
+        *)
+            helper_invocation="$configured_helper"
+            ;;
+    esac
+
+    # Keep anneal itself as root so it can update /var/lib/anneal/anneal.db while
+    # dropping privileges for the AUR helper (makepkg cannot run as root).
+    printf 'runuser -u %s -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME %s\n' \
+        "$build_user" "$helper_invocation"
+}
+
 # Read the list of target packages from stdin if available (provided by pacman hook or caller)
 targets=""
 if [[ ! -t 0 ]]; then
@@ -7,7 +105,7 @@ if [[ ! -t 0 ]]; then
 fi
 
 # 1. Trigger anneal (proactive rebuild detection)
-if [[ -n "$targets" ]] && command -v anneal >/dev/null 2>&1; then
+if [[ "$DRY_RUN" != true && -n "$targets" ]] && command -v anneal >/dev/null 2>&1; then
     echo "$targets" | /usr/bin/anneal trigger >/dev/null 2>&1 || true
 fi
 
@@ -41,6 +139,35 @@ if command -v anneal >/dev/null 2>&1; then
         queue_summary=$(anneal list 2>/dev/null | tail -n 1)
         num_packages=$(echo "$queue_summary" | grep -oP '\d+' || echo "0")
     fi
+fi
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo "[rebuild-check] DRY RUN: orphans=$([[ -n "$orphans" ]] && echo yes || echo no), anneal_queued=${num_packages}, checkrebuild=$([[ -n "$rebuild_output" ]] && echo yes || echo no)"
+    if [[ "$EUID" -eq 0 ]]; then
+        build_user=$(resolve_build_user || true)
+        if [[ -z "$build_user" ]]; then
+            echo "[rebuild-check] DRY RUN ERROR: no non-root build user resolved" >&2
+            exit 1
+        fi
+        build_home=$(getent passwd "$build_user" 2>/dev/null | cut -d: -f6 || true)
+        export PATH="/usr/local/bin:/usr/bin:${PATH}"
+        if [[ -n "$build_home" && -d "${build_home}/.local/bin" ]]; then
+            export PATH="${build_home}/.local/bin:${PATH}"
+        fi
+        helper_cmd=$(build_anneal_helper_cmd "$build_user" || true)
+        echo "[rebuild-check] DRY RUN: build_user=$build_user build_home=$build_home"
+        echo "[rebuild-check] DRY RUN: helper_cmd=$helper_cmd"
+        runuser -u "$build_user" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME bash -c '
+            echo "[rebuild-check] DRY RUN: dropped_uid=$(id -u) dropped_user=$(id -un) HOME=$HOME"
+            if [[ -f "$HOME/.config/paru-wrapper/paru-wrapper.conf" ]]; then
+                source "$HOME/.config/paru-wrapper/paru-wrapper.conf"
+                echo "[rebuild-check] DRY RUN: PARU_WRAPPER_REPO=${PARU_WRAPPER_REPO:-} PARU_WRAPPER_REPO_DB=${PARU_WRAPPER_REPO_DB:-}"
+            fi
+        '
+    else
+        echo "[rebuild-check] DRY RUN: running as non-root user $(id -un) (HOME=$HOME)"
+    fi
+    exit 0
 fi
 
 if [[ -n "$orphans" ]] || [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output" ]]; then
@@ -81,16 +208,42 @@ if [[ -n "$orphans" ]] || [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output"
         sleep 0.5
 
         # 1. Clean orphans
-        orphans_now=$(pacman -Qtdq 2>/dev/null || true)
-        if [[ -n "$orphans_now" ]]; then
+        mapfile -t orphans_now < <(pacman -Qtdq 2>/dev/null || true)
+        if [[ ${#orphans_now[@]} -gt 0 ]]; then
             echo -e "\n[rebuild-check] Cleaning up orphaned packages..."
-            pacman -Rns --noconfirm $orphans_now
+            if [[ "$EUID" -eq 0 ]]; then
+                pacman -Rns --noconfirm -- "${orphans_now[@]}"
+            else
+                sudo pacman -Rns --noconfirm -- "${orphans_now[@]}"
+            fi
         fi
 
         # 2. Launch rebuilds
         if [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output" ]]; then
-            echo -e "\n[rebuild-check] Launching 'anneal rebuild --force --checkrebuild -- --noconfirm'..."
-            anneal rebuild --force --checkrebuild -- --noconfirm
+            if [[ "$EUID" -eq 0 ]]; then
+                build_user=$(resolve_build_user || true)
+                if [[ -z "$build_user" ]]; then
+                    echo "[rebuild-check] Error: Refusing to run 'anneal rebuild' as root because no non-root build user could be resolved." >&2
+                else
+                    build_home=$(getent passwd "$build_user" 2>/dev/null | cut -d: -f6 || true)
+                    export PATH="/usr/local/bin:/usr/bin:${PATH}"
+                    if [[ -n "$build_home" && -d "${build_home}/.local/bin" ]]; then
+                        export PATH="${build_home}/.local/bin:${PATH}"
+                    fi
+                    helper_cmd=$(build_anneal_helper_cmd "$build_user" || true)
+                    if [[ -n "$helper_cmd" ]]; then
+                        echo -e "\n[rebuild-check] Launching 'anneal rebuild --force --checkrebuild --cmd \"$helper_cmd\" -- --noconfirm'..."
+                        anneal rebuild --force --checkrebuild --cmd "$helper_cmd" -- --noconfirm
+                    else
+                        echo -e "\n[rebuild-check] Launching 'anneal rebuild --force --checkrebuild -- --noconfirm' as '$build_user'..."
+                        runuser -u "$build_user" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME \
+                            anneal rebuild --force --checkrebuild -- --noconfirm
+                    fi
+                fi
+            else
+                echo -e "\n[rebuild-check] Launching 'anneal rebuild --force --checkrebuild -- --noconfirm'..."
+                anneal rebuild --force --checkrebuild -- --noconfirm
+            fi
         fi
 
         echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] rebuild-check background task completed ==="
