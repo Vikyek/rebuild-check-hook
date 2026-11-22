@@ -98,6 +98,31 @@ build_anneal_helper_cmd() {
         "$build_user" "$helper_invocation"
 }
 
+wait_for_pacman_db_unlock() {
+    local timeout="${1:-30}"
+    local lock_path="${REBUILD_CHECK_PACMAN_LOCK:-/var/lib/pacman/db.lck}"
+    [[ -e "$lock_path" ]] || return 0
+
+    local deadline=$((SECONDS + timeout))
+    local logged=false
+    while [[ -e "$lock_path" ]]; do
+        if (( SECONDS >= deadline )); then
+            if command -v pgrep >/dev/null 2>&1 && pgrep -x pacman >/dev/null 2>&1; then
+                echo "[rebuild-check] Warning: Timed out after ${timeout}s waiting for active pacman process to release ${lock_path}." >&2
+            else
+                echo "[rebuild-check] Warning: ${lock_path} still present after ${timeout}s (no active pacman process detected)." >&2
+            fi
+            return 1
+        fi
+        if [[ "$logged" == false ]]; then
+            echo "[rebuild-check] Waiting up to ${timeout}s for ${lock_path} to clear..."
+            logged=true
+        fi
+        sleep 0.5
+    done
+    return 0
+}
+
 # Read the list of target packages from stdin if available (provided by pacman hook or caller)
 targets=""
 if [[ ! -t 0 ]]; then
@@ -185,66 +210,92 @@ if [[ -n "$orphans" ]] || [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output"
     (
         trap '' HUP INT
 
-        log_file="/var/log/rebuild-check.log"
+        log_file="${REBUILD_CHECK_LOG_FILE:-/var/log/rebuild-check.log}"
         if ! touch "$log_file" 2>/dev/null; then
             log_file="/tmp/rebuild-check.log"
         fi
 
-        # Log background execution output/errors to log file, and mirror to /dev/tty if available
-        if [[ -c /dev/tty ]] && [[ -w /dev/tty ]]; then
-            exec > >(tee -a "$log_file" > /dev/tty 2>/dev/null) 2>&1 || exec >> "$log_file" 2>&1
+        # Log background execution output/errors to log file, and mirror to /dev/tty only when accessible
+        if (: >/dev/tty) 2>/dev/null; then
+            exec > >(tee -a "$log_file" 2>/dev/null > /dev/tty) 2>&1 || exec >> "$log_file" 2>&1
         else
             exec >> "$log_file" 2>&1
         fi
 
-        echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] rebuild-check background task started ==="
-
-        # Wait for pacman to release the database lock
-        while [ -f /var/lib/pacman/db.lck ]; do
-            sleep 0.2
-        done
-        # Short sleep to let the user's shell prompt restore
-        sleep 0.5
-
-        # 1. Clean orphans
-        mapfile -t orphans_now < <(pacman -Qtdq 2>/dev/null || true)
-        if [[ ${#orphans_now[@]} -gt 0 ]]; then
-            echo -e "\n[rebuild-check] Cleaning up orphaned packages..."
-            if [[ "$EUID" -eq 0 ]]; then
-                pacman -Rns --noconfirm -- "${orphans_now[@]}"
-            else
-                sudo pacman -Rns --noconfirm -- "${orphans_now[@]}"
+        lock_file="${REBUILD_CHECK_LOCK_FILE:-/run/lock/rebuild-check.lock}"
+        if ! { : >> "$lock_file"; } 2>/dev/null; then
+            lock_file="/tmp/rebuild-check.lock"
+            if ! { : >> "$lock_file"; } 2>/dev/null; then
+                lock_file="/tmp/rebuild-check-${EUID}.lock"
+                : >> "$lock_file"
             fi
         fi
 
-        # 2. Launch rebuilds
-        if [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output" ]]; then
-            if [[ "$EUID" -eq 0 ]]; then
-                build_user=$(resolve_build_user || true)
-                if [[ -z "$build_user" ]]; then
-                    echo "[rebuild-check] Error: Refusing to run 'anneal rebuild' as root because no non-root build user could be resolved." >&2
-                else
-                    build_home=$(getent passwd "$build_user" 2>/dev/null | cut -d: -f6 || true)
-                    export PATH="/usr/local/bin:/usr/bin:${PATH}"
-                    if [[ -n "$build_home" && -d "${build_home}/.local/bin" ]]; then
-                        export PATH="${build_home}/.local/bin:${PATH}"
-                    fi
-                    helper_cmd=$(build_anneal_helper_cmd "$build_user" || true)
-                    if [[ -n "$helper_cmd" ]]; then
-                        echo -e "\n[rebuild-check] Launching 'anneal rebuild --force --checkrebuild --cmd \"$helper_cmd\" -- --noconfirm'..."
-                        anneal rebuild --force --checkrebuild --cmd "$helper_cmd" -- --noconfirm
+        has_rebuild_output=0
+        [[ -n "$rebuild_output" ]] && has_rebuild_output=1
+        export num_packages has_rebuild_output
+        export -f resolve_build_user build_anneal_helper_cmd wait_for_pacman_db_unlock
+
+        flock_rc=0
+        flock -n -E 75 -o "$lock_file" bash -c '
+            echo "=== [$(date '\''+%Y-%m-%d %H:%M:%S'\'')] rebuild-check background task started ==="
+
+            # Wait boundedly for pacman to release the database lock
+            db_unlocked=true
+            if ! wait_for_pacman_db_unlock "${REBUILD_CHECK_DB_LOCK_TIMEOUT:-30}"; then
+                db_unlocked=false
+            fi
+            # Short sleep to let the user'\''s shell prompt restore
+            sleep 0.5
+
+            # 1. Clean orphans
+            mapfile -t orphans_now < <(pacman -Qtdq 2>/dev/null || true)
+            if [[ ${#orphans_now[@]} -gt 0 ]]; then
+                if [[ "$db_unlocked" == true ]] && wait_for_pacman_db_unlock "${REBUILD_CHECK_ORPHAN_LOCK_TIMEOUT:-20}"; then
+                    echo -e "\n[rebuild-check] Cleaning up orphaned packages..."
+                    if [[ "$EUID" -eq 0 ]]; then
+                        pacman -Rns --noconfirm -- "${orphans_now[@]}" || echo "[rebuild-check] Warning: Orphan cleanup failed (exit $?)." >&2
                     else
-                        echo -e "\n[rebuild-check] Launching 'anneal rebuild --force --checkrebuild -- --noconfirm' as '$build_user'..."
-                        runuser -u "$build_user" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME \
-                            anneal rebuild --force --checkrebuild -- --noconfirm
+                        sudo pacman -Rns --noconfirm -- "${orphans_now[@]}" || echo "[rebuild-check] Warning: Orphan cleanup failed (exit $?)." >&2
                     fi
+                else
+                    echo "[rebuild-check] Skipping orphan cleanup because ${REBUILD_CHECK_PACMAN_LOCK:-/var/lib/pacman/db.lck} is still locked." >&2
                 fi
-            else
-                echo -e "\n[rebuild-check] Launching 'anneal rebuild --force --checkrebuild -- --noconfirm'..."
-                anneal rebuild --force --checkrebuild -- --noconfirm
             fi
-        fi
 
-        echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] rebuild-check background task completed ==="
-    ) < /dev/null & disown
+            # 2. Launch rebuilds
+            if [[ "$num_packages" -gt 0 ]] || [[ "$has_rebuild_output" -eq 1 ]]; then
+                if [[ "$EUID" -eq 0 ]]; then
+                    build_user=$(resolve_build_user || true)
+                    if [[ -z "$build_user" ]]; then
+                        echo "[rebuild-check] Error: Refusing to run '\''anneal rebuild'\'' as root because no non-root build user could be resolved." >&2
+                    else
+                        build_home=$(getent passwd "$build_user" 2>/dev/null | cut -d: -f6 || true)
+                        export PATH="/usr/local/bin:/usr/bin:${PATH}"
+                        if [[ -n "$build_home" && -d "${build_home}/.local/bin" ]]; then
+                            export PATH="${build_home}/.local/bin:${PATH}"
+                        fi
+                        helper_cmd=$(build_anneal_helper_cmd "$build_user" || true)
+                        if [[ -n "$helper_cmd" ]]; then
+                            echo -e "\n[rebuild-check] Launching '\''anneal rebuild --force --checkrebuild --cmd \"$helper_cmd\" -- --noconfirm'\''..."
+                            anneal rebuild --force --checkrebuild --cmd "$helper_cmd" -- --noconfirm
+                        else
+                            echo -e "\n[rebuild-check] Launching '\''anneal rebuild --force --checkrebuild -- --noconfirm'\'' as '\''$build_user'\''..."
+                            runuser -u "$build_user" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME \
+                                anneal rebuild --force --checkrebuild -- --noconfirm
+                        fi
+                    fi
+                else
+                    echo -e "\n[rebuild-check] Launching '\''anneal rebuild --force --checkrebuild -- --noconfirm'\''..."
+                    anneal rebuild --force --checkrebuild -- --noconfirm
+                fi
+            fi
+
+            echo "=== [$(date '\''+%Y-%m-%d %H:%M:%S'\'')] rebuild-check background task completed ==="
+        ' || flock_rc=$?
+
+        if [[ "$flock_rc" -eq 75 ]]; then
+            echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Another rebuild-check background instance is already active (${lock_file}); skipping overlapping run ==="
+        fi
+    ) < /dev/null >/dev/null 2>&1 & disown
 fi
