@@ -98,6 +98,71 @@ build_anneal_helper_cmd() {
         "$build_user" "$helper_invocation"
 }
 
+resolve_cleanup_builddeps() {
+    if [[ -n "${PARU_WRAPPER_CLEANUP_BUILDDEPS+x}" ]]; then
+        : "${PARU_WRAPPER_CLEANUP_BUILDDEPS:=0}"
+        return 0
+    fi
+
+    local conf_file=""
+    if [[ "$EUID" -eq 0 ]]; then
+        local build_user build_home
+        build_user=$(resolve_build_user || true)
+        if [[ -n "$build_user" ]]; then
+            build_home=$(getent passwd "$build_user" 2>/dev/null | cut -d: -f6 || true)
+            if [[ -n "$build_home" ]]; then
+                conf_file="${build_home}/.config/paru-wrapper/paru-wrapper.conf"
+            fi
+        fi
+    else
+        conf_file="${XDG_CONFIG_HOME:-$HOME/.config}/paru-wrapper/paru-wrapper.conf"
+    fi
+
+    if [[ -n "$conf_file" && -r "$conf_file" ]]; then
+        local parsed
+        parsed=$(awk -F= '
+            /^[[:space:]]*(export[[:space:]]+)?PARU_WRAPPER_CLEANUP_BUILDDEPS=/ {
+                val = $2
+                sub(/[[:space:]]*#.*/, "", val)
+                gsub(/["'\''[:space:]]/, "", val)
+                last = val
+            }
+            END { print last }
+        ' "$conf_file" 2>/dev/null || true)
+        if [[ -n "$parsed" ]]; then
+            PARU_WRAPPER_CLEANUP_BUILDDEPS="$parsed"
+        fi
+    fi
+
+    : "${PARU_WRAPPER_CLEANUP_BUILDDEPS:=0}"
+}
+
+is_builddep_or_toolchain() {
+    local pkg="$1"
+    local base="${pkg%-git}"
+    base="${base%-bin}"
+
+    case "$base" in
+        base-devel|gcc|gcc[0-9]*|gcc-fortran|gcc-objc|clang|clang[0-9]*|llvm|llvm[0-9]*|lld|lldb|binutils|nasm|yasm|zig|ccache|mold|chrpath|patchelf|swig|*-toolchain|mingw-w64-*)
+            return 0
+            ;;
+        rustup|rust|rust-src|cargo|cargo-*|cbindgen|maturin|go|go-tools|jdk*-openjdk|openjdk*|maven|gradle|ant|dotnet-sdk*|nodejs|npm|yarn|pnpm|bun|deno|luarocks|ghc|cabal-install|stack|cython|python-build|python-installer|python-setuptools|python-setuptools-*|python-wheel|python-hatchling|python-flit-core|python-poetry-core|python-sphinx|python-sphinx-*)
+            return 0
+            ;;
+        cmake|extra-cmake-modules|meson|ninja|scons|waf|make|patch|pkgconf|autoconf|autoconf-*|automake|bison|flex|m4|scdoc|doxygen|asciidoc|asciidoctor|pandoc|pandoc-*|help2man|gtk-doc|hotdoc|itstool|xmlto|po4a|texinfo|intltool|perl-xml-parser|gobject-introspection|vala|glslang|shaderc|vulkan-headers|spirv-headers|spirv-tools|wayland-protocols|xorgproto|gendesk|docbook-*|qt5-tools|qt6-tools)
+            return 0
+            ;;
+    esac
+
+    case "$pkg" in
+        *-headers|*-docs)
+            return 0
+            ;;
+    esac
+
+    return 1
+}
+
 wait_for_pacman_db_unlock() {
     local timeout="${1:-30}"
     local lock_path="${REBUILD_CHECK_PACMAN_LOCK:-/var/lib/pacman/db.lck}"
@@ -154,8 +219,25 @@ if [[ -x /usr/bin/checkrebuild ]]; then
     rebuild_output=$(/usr/bin/checkrebuild "${include_args[@]}" </dev/null 2>/dev/null || true)
 fi
 
-# 3. Check for orphans
-orphans=$(pacman -Qtdq 2>/dev/null || true)
+# 3. Check for orphans (respecting PARU_WRAPPER_CLEANUP_BUILDDEPS)
+resolve_cleanup_builddeps
+export PARU_WRAPPER_CLEANUP_BUILDDEPS
+
+orphans_raw=$(pacman -Qtdq 2>/dev/null || true)
+orphans=""
+skipped_builddep_orphans=""
+if [[ -n "$orphans_raw" ]]; then
+    while IFS= read -r orphan_pkg; do
+        [[ -z "$orphan_pkg" ]] && continue
+        if [[ "${PARU_WRAPPER_CLEANUP_BUILDDEPS:-0}" != "1" ]] && is_builddep_or_toolchain "$orphan_pkg"; then
+            skipped_builddep_orphans+="${orphan_pkg}"$'\n'
+        else
+            orphans+="${orphan_pkg}"$'\n'
+        fi
+    done <<< "$orphans_raw"
+    orphans="${orphans%$'\n'}"
+    skipped_builddep_orphans="${skipped_builddep_orphans%$'\n'}"
+fi
 
 # 4. Check if there are packages that need rebuilding (either queued in anneal or detected by checkrebuild)
 num_packages=0
@@ -166,7 +248,7 @@ if command -v anneal >/dev/null 2>&1; then
 fi
 
 if [[ "$DRY_RUN" == true ]]; then
-    echo "[rebuild-check] DRY RUN: orphans=$([[ -n "$orphans" ]] && echo yes || echo no), anneal_queued=${num_packages}, checkrebuild=$([[ -n "$rebuild_output" ]] && echo yes || echo no)"
+    echo "[rebuild-check] DRY RUN: orphans=$([[ -n "$orphans" ]] && echo yes || echo no), cleanup_builddeps=${PARU_WRAPPER_CLEANUP_BUILDDEPS}, skipped_builddeps=$([[ -n "$skipped_builddep_orphans" ]] && echo yes || echo no), anneal_queued=${num_packages}, checkrebuild=$([[ -n "$rebuild_output" ]] && echo yes || echo no)"
     if [[ "$EUID" -eq 0 ]]; then
         build_user=$(resolve_build_user || true)
         if [[ -z "$build_user" ]]; then
@@ -234,36 +316,20 @@ if [[ -n "$orphans" ]] || [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output"
         has_rebuild_output=0
         [[ -n "$rebuild_output" ]] && has_rebuild_output=1
         export num_packages has_rebuild_output
-        export -f resolve_build_user build_anneal_helper_cmd wait_for_pacman_db_unlock
+        export -f resolve_build_user build_anneal_helper_cmd wait_for_pacman_db_unlock is_builddep_or_toolchain
 
         flock_rc=0
         flock -n -E 75 -o "$lock_file" bash -c '
             echo "=== [$(date '\''+%Y-%m-%d %H:%M:%S'\'')] rebuild-check background task started ==="
 
             # Wait boundedly for pacman to release the database lock
-            db_unlocked=true
             if ! wait_for_pacman_db_unlock "${REBUILD_CHECK_DB_LOCK_TIMEOUT:-30}"; then
-                db_unlocked=false
+                echo "[rebuild-check] Warning: Proceeding after bounded wait for ${REBUILD_CHECK_PACMAN_LOCK:-/var/lib/pacman/db.lck}." >&2
             fi
             # Short sleep to let the user'\''s shell prompt restore
             sleep 0.5
 
-            # 1. Clean orphans
-            mapfile -t orphans_now < <(pacman -Qtdq 2>/dev/null || true)
-            if [[ ${#orphans_now[@]} -gt 0 ]]; then
-                if [[ "$db_unlocked" == true ]] && wait_for_pacman_db_unlock "${REBUILD_CHECK_ORPHAN_LOCK_TIMEOUT:-20}"; then
-                    echo -e "\n[rebuild-check] Cleaning up orphaned packages..."
-                    if [[ "$EUID" -eq 0 ]]; then
-                        pacman -Rns --noconfirm -- "${orphans_now[@]}" || echo "[rebuild-check] Warning: Orphan cleanup failed (exit $?)." >&2
-                    else
-                        sudo pacman -Rns --noconfirm -- "${orphans_now[@]}" || echo "[rebuild-check] Warning: Orphan cleanup failed (exit $?)." >&2
-                    fi
-                else
-                    echo "[rebuild-check] Skipping orphan cleanup because ${REBUILD_CHECK_PACMAN_LOCK:-/var/lib/pacman/db.lck} is still locked." >&2
-                fi
-            fi
-
-            # 2. Launch rebuilds
+            # 1. Launch rebuilds before orphan cleanup so build-deps/toolchains remain intact during rebuilds
             if [[ "$num_packages" -gt 0 ]] || [[ "$has_rebuild_output" -eq 1 ]]; then
                 if [[ "$EUID" -eq 0 ]]; then
                     build_user=$(resolve_build_user || true)
@@ -288,6 +354,31 @@ if [[ -n "$orphans" ]] || [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output"
                 else
                     echo -e "\n[rebuild-check] Launching '\''anneal rebuild --force --checkrebuild -- --noconfirm'\''..."
                     anneal rebuild --force --checkrebuild -- --noconfirm
+                fi
+            fi
+
+            # 2. Clean orphans after rebuilds, respecting PARU_WRAPPER_CLEANUP_BUILDDEPS (default 0)
+            mapfile -t orphans_now < <(pacman -Qtdq 2>/dev/null || true)
+            orphans_to_remove=()
+            for orphan_pkg in "${orphans_now[@]}"; do
+                [[ -z "$orphan_pkg" ]] && continue
+                if [[ "${PARU_WRAPPER_CLEANUP_BUILDDEPS:-0}" != "1" ]] && is_builddep_or_toolchain "$orphan_pkg"; then
+                    echo "[rebuild-check] Skipping build-dep/toolchain orphan '\''$orphan_pkg'\'' (PARU_WRAPPER_CLEANUP_BUILDDEPS=${PARU_WRAPPER_CLEANUP_BUILDDEPS:-0})."
+                else
+                    orphans_to_remove+=("$orphan_pkg")
+                fi
+            done
+
+            if [[ ${#orphans_to_remove[@]} -gt 0 ]]; then
+                if wait_for_pacman_db_unlock "${REBUILD_CHECK_ORPHAN_LOCK_TIMEOUT:-20}"; then
+                    echo -e "\n[rebuild-check] Cleaning up ${#orphans_to_remove[@]} orphaned package(s): ${orphans_to_remove[*]}"
+                    if [[ "$EUID" -eq 0 ]]; then
+                        pacman -Rns --noconfirm -- "${orphans_to_remove[@]}" || echo "[rebuild-check] Warning: Orphan cleanup failed (exit $?)." >&2
+                    else
+                        sudo pacman -Rns --noconfirm -- "${orphans_to_remove[@]}" || echo "[rebuild-check] Warning: Orphan cleanup failed (exit $?)." >&2
+                    fi
+                else
+                    echo "[rebuild-check] Skipping orphan cleanup because ${REBUILD_CHECK_PACMAN_LOCK:-/var/lib/pacman/db.lck} is still locked." >&2
                 fi
             fi
 
