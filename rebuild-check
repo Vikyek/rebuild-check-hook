@@ -188,15 +188,257 @@ wait_for_pacman_db_unlock() {
     return 0
 }
 
+# Expand target packages with their stripped Provides names (one per line, deduplicated).
+expand_targets_with_provides() {
+    local -a raw_targets=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && raw_targets+=("$line")
+    done
+    [[ ${#raw_targets[@]} -gt 0 ]] || return 0
+
+    {
+        printf '%s\n' "${raw_targets[@]}"
+        if command -v expac >/dev/null 2>&1 && [[ "$(command -v pacman 2>/dev/null || true)" == "/usr/bin/pacman" ]]; then
+            expac -Q '%P' "${raw_targets[@]}" 2>/dev/null | tr ' ' '\n' | sed -E 's/[=<>].*$//'
+        else
+            LC_ALL=C pacman -Qi "${raw_targets[@]}" 2>/dev/null | awk -F '[ \t]*:[ \t]*' '
+                /^Provides[ \t]*:/ && $2 != "None" && $2 != "" {
+                    n = split($2, arr, /[[:space:]]+/)
+                    for (i = 1; i <= n; i++) {
+                        sub(/[=<>].*$/, "", arr[i])
+                        if (arr[i] != "") print arr[i]
+                    }
+                }
+            '
+        fi
+    } | awk 'NF && !seen[$0]++'
+}
+
+# Fast check for broken official [core]/[extra]/[multilib] packages without optdepend false positives.
+detect_broken_official_pkgs() {
+    local expanded_input="${1:-}"
+    if [[ "$(command -v pacman 2>/dev/null || true)" == "/usr/bin/pacman" ]] && command -v python3 >/dev/null 2>&1 && python3 -c "import pyalpm" 2>/dev/null; then
+        python3 - "$expanded_input" << 'PYDETECT' 2>/dev/null || true
+import os, re, stat, struct, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+import pyalpm
+
+triggers = {ln.strip() for ln in sys.argv[1].splitlines() if ln.strip()}
+h = pyalpm.Handle("/", "/var/lib/pacman")
+localdb = h.get_localdb()
+
+official_names = {}
+for r in ("core", "extra", "multilib"):
+    try:
+        for p in h.register_syncdb(r, 0).pkgcache:
+            official_names.setdefault(p.name, r)
+    except Exception:
+        pass
+
+custom_pkgs = set()
+try:
+    repos = subprocess.check_output(["pacconf", "--repo-list"], text=True, stderr=subprocess.DEVNULL).splitlines()
+except Exception:
+    repos = []
+for r in repos:
+    if r not in ("core", "extra", "multilib") and not r.endswith("-testing"):
+        try:
+            for p in h.register_syncdb(r, 0).pkgcache:
+                custom_pkgs.add(p.name)
+        except Exception:
+            pass
+
+installed_pkgs = {p.name: p for p in localdb.pkgcache}
+try:
+    foreign = set(subprocess.check_output(["pacman", "-Qqm"], text=True, stderr=subprocess.DEVNULL).splitlines())
+except Exception:
+    foreign = set()
+
+non_official_installed = foreign | (custom_pkgs & installed_pkgs.keys()) | {n for n in installed_pkgs if n.endswith("-git")}
+
+seed_names = set(triggers)
+for name in non_official_installed:
+    p = installed_pkgs.get(name)
+    if not p:
+        continue
+    if any(".so" in rel and rel.startswith(("usr/lib/", "usr/lib32/")) for rel, _, _ in p.files):
+        seed_names.add(name)
+        for prov in p.provides:
+            seed_names.add(re.sub(r"[=<>].*$", "", prov))
+
+candidates = set(triggers & official_names.keys())
+for p in localdb.pkgcache:
+    if p.name not in official_names:
+        continue
+    for dep in p.depends:
+        if re.sub(r"[=<>].*$", "", dep) in seed_names:
+            candidates.add(p.name)
+            break
+
+if not candidates:
+    sys.exit(0)
+
+pkg_own_libs = {}
+dir_groups = {}
+for name in sorted(candidates):
+    p = installed_pkgs.get(name)
+    if not p:
+        continue
+    own = set()
+    for rel, _, _ in p.files:
+        if rel.endswith("/"):
+            continue
+        base = os.path.basename(rel)
+        if ".so" in base:
+            own.add(base)
+        if not (".so" in base or "/bin/" in ("/" + rel) or "/libexec/" in ("/" + rel) or rel.startswith(("usr/bin/", "usr/lib/", "usr/lib32/"))):
+            continue
+        full = "/" + rel
+        try:
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111):
+                continue
+            with open(full, "rb") as fp:
+                hdr = fp.read(20)
+            if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+                continue
+            e_class = hdr[4]
+            e_machine = struct.unpack("<H", hdr[18:20])[0]
+            if not ((e_class == 2 and e_machine == 62) or (e_class == 1 and e_machine == 3)):
+                continue
+            dir_groups.setdefault((os.path.dirname(full), e_class), []).append((full, name))
+        except OSError:
+            continue
+    pkg_own_libs[name] = own
+
+lib_files = {1: set(), 2: set()}
+for e_class, d in ((2, "/usr/lib"), (1, "/usr/lib32")):
+    try:
+        for entry in os.scandir(d):
+            if ".so" in entry.name:
+                lib_files[e_class].add(entry.name)
+    except OSError:
+        pass
+
+def stem_exists(soname, e_class):
+    stem = re.sub(r"\.so(\..*)?$", "", soname)
+    if not stem:
+        return False
+    p1 = stem + ".so"
+    p2 = stem + "-"
+    for fn in lib_files[e_class]:
+        if fn.startswith(p1) or (fn.startswith(p2) and ".so" in fn):
+            return True
+    return False
+
+def check_group(item):
+    (dpath, e_class), items = item
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    prev_ld = env.get("LD_LIBRARY_PATH", "")
+    extra_dirs = [dpath]
+    parent_lib = os.path.join(os.path.dirname(dpath), "lib")
+    if os.path.isdir(parent_lib):
+        extra_dirs.append(parent_lib)
+    env["LD_LIBRARY_PATH"] = ":".join(extra_dirs + ([prev_ld] if prev_ld else []))
+    path_to_pkg = dict(items)
+    paths = [x[0] for x in items]
+    hits = set()
+    for i in range(0, len(paths), 50):
+        chunk = paths[i:i+50]
+        res = subprocess.run(["ldd", *chunk], env=env, capture_output=True, text=True)
+        cur_file = chunk[0] if len(chunk) == 1 else None
+        for ln in res.stdout.splitlines():
+            if ln and not ln[0].isspace() and ln.endswith(":"):
+                cur_file = ln[:-1]
+            elif "=> not found" in ln and cur_file and cur_file in path_to_pkg:
+                lib = ln.strip().split()[0]
+                pkg = path_to_pkg[cur_file]
+                if lib not in pkg_own_libs.get(pkg, ()) and stem_exists(lib, e_class):
+                    hits.add((pkg, official_names[pkg]))
+    return hits
+
+broken = set()
+with ThreadPoolExecutor(max_workers=8) as ex:
+    for hits in ex.map(check_group, dir_groups.items()):
+        broken.update(hits)
+
+for pkg, repo in sorted(broken):
+    print(f"{pkg}\t{repo}")
+PYDETECT
+        return 0
+    fi
+
+    # Pure shell fallback when pyalpm is unavailable (or pacman is mocked in tests)
+    local -A official_repo_map=()
+    local r p
+    while read -r r p _; do
+        [[ -n "$r" && -n "$p" && -z "${official_repo_map[$p]:-}" ]] && official_repo_map["$p"]="$r"
+    done < <(pacman -Sl core extra multilib 2>/dev/null || true)
+    [[ ${#official_repo_map[@]} -gt 0 ]] || return 0
+
+    local -A seed_map=()
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && seed_map["$p"]=1
+    done <<< "$expanded_input"
+
+    local non_official_raw=""
+    non_official_raw=$({
+        pacman -Qqm 2>/dev/null || true
+        pacman -Qq 2>/dev/null | grep -E '\-git$' || true
+    } | awk 'NF && !seen[$0]++')
+    if [[ -n "$non_official_raw" ]]; then
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && seed_map["$p"]=1
+        done < <(printf '%s\n' "$non_official_raw" | expand_targets_with_provides)
+    fi
+
+    local -A candidate_map=()
+    for p in "${!seed_map[@]}"; do
+        [[ -n "${official_repo_map[$p]:-}" ]] && candidate_map["$p"]=1
+        if command -v pactree >/dev/null 2>&1; then
+            while IFS= read -r r; do
+                [[ -n "$r" && -n "${official_repo_map[$r]:-}" ]] && candidate_map["$r"]=1
+            done < <(pactree -rud1 "$p" 2>/dev/null || true)
+        fi
+    done
+
+    local pkg f lib stem
+    for pkg in $(printf '%s\n' "${!candidate_map[@]}" | sort -u); do
+        local pkg_broken=false
+        while IFS= read -r f; do
+            [[ -f "$f" && ! -L "$f" && -x "$f" ]] || continue
+            [[ "$f" == /usr/bin/* || "$f" == /usr/lib/* || "$f" == /usr/lib32/* || "$f" == /opt/* ]] || continue
+            while IFS= read -r lib; do
+                stem="${lib%%.so*}"
+                [[ -n "$stem" ]] || continue
+                if compgen -G "/usr/lib/${stem}.so*" >/dev/null || compgen -G "/usr/lib/${stem}-*.so*" >/dev/null || \
+                   compgen -G "/usr/lib32/${stem}.so*" >/dev/null || compgen -G "/usr/lib32/${stem}-*.so*" >/dev/null; then
+                    printf '%s\t%s\n' "$pkg" "${official_repo_map[$pkg]}"
+                    pkg_broken=true
+                    break
+                fi
+            done < <(LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:$(dirname "$f")" LC_ALL=C ldd "$f" 2>/dev/null | awk '/=> not found/ { print $1 }')
+            [[ "$pkg_broken" == true ]] && break
+        done < <(pacman -Qlq "$pkg" 2>/dev/null || true)
+    done
+}
+
 # Read the list of target packages from stdin if available (provided by pacman hook or caller)
 targets=""
 if [[ ! -t 0 ]]; then
     targets=$(cat)
 fi
 
+expanded_targets=""
+if [[ -n "$targets" ]]; then
+    expanded_targets=$(printf '%s\n' "$targets" | expand_targets_with_provides)
+fi
+
 # 1. Trigger anneal (proactive rebuild detection)
-if [[ "$DRY_RUN" != true && -n "$targets" ]] && command -v anneal >/dev/null 2>&1; then
-    echo "$targets" | /usr/bin/anneal trigger >/dev/null 2>&1 || true
+if [[ "$DRY_RUN" != true && -n "$expanded_targets" ]] && command -v anneal >/dev/null 2>&1; then
+    printf '%s\n' "$expanded_targets" | /usr/bin/anneal trigger >/dev/null 2>&1 || true
 fi
 
 # 2. Run checkrebuild (reactive check for broken shared libraries)
@@ -217,6 +459,28 @@ if [[ -x /usr/bin/checkrebuild ]]; then
     # which restricts checkrebuild to depth-1 reverse dependencies (pactree -rud1)
     # and misses transitive ABI breaks (depth-2+).
     rebuild_output=$(/usr/bin/checkrebuild "${include_args[@]}" </dev/null 2>/dev/null || true)
+fi
+
+official_rebuild_output=$(detect_broken_official_pkgs "$expanded_targets" || true)
+if [[ -n "$official_rebuild_output" ]]; then
+    rebuild_output=$(printf '%s\n%s\n' "$rebuild_output" "$official_rebuild_output" | awk -F'\t' 'NF && !seen[$1]++')
+fi
+
+# Partition detected broken packages into official vs non-official/AUR/custom
+official_broken_pkgs=()
+non_official_broken_pkgs=()
+if [[ -n "$rebuild_output" ]]; then
+    while IFS=$'\t' read -r b_pkg b_repo _; do
+        [[ -n "$b_pkg" ]] || continue
+        case "$b_repo" in
+            core|extra|multilib|core-testing|extra-testing|multilib-testing)
+                official_broken_pkgs+=("$b_pkg")
+                ;;
+            *)
+                non_official_broken_pkgs+=("$b_pkg")
+                ;;
+        esac
+    done <<< "$rebuild_output"
 fi
 
 # 3. Check for orphans (respecting PARU_WRAPPER_CLEANUP_BUILDDEPS)
@@ -248,7 +512,11 @@ if command -v anneal >/dev/null 2>&1; then
 fi
 
 if [[ "$DRY_RUN" == true ]]; then
-    echo "[rebuild-check] DRY RUN: orphans=$([[ -n "$orphans" ]] && echo yes || echo no), cleanup_builddeps=${PARU_WRAPPER_CLEANUP_BUILDDEPS}, skipped_builddeps=$([[ -n "$skipped_builddep_orphans" ]] && echo yes || echo no), anneal_queued=${num_packages}, checkrebuild=$([[ -n "$rebuild_output" ]] && echo yes || echo no)"
+    echo "[rebuild-check] DRY RUN: orphans=$([[ -n "$orphans" ]] && echo yes || echo no), cleanup_builddeps=${PARU_WRAPPER_CLEANUP_BUILDDEPS}, skipped_builddeps=$([[ -n "$skipped_builddep_orphans" ]] && echo yes || echo no), anneal_queued=${num_packages}, checkrebuild=$([[ -n "$rebuild_output" ]] && echo yes || echo no), official_broken=${#official_broken_pkgs[@]}, non_official_broken=${#non_official_broken_pkgs[@]}"
+    if [[ -n "$rebuild_output" ]]; then
+        echo "[rebuild-check] DRY RUN: detected broken packages:"
+        printf '%s\n' "$rebuild_output"
+    fi
     if [[ "$EUID" -eq 0 ]]; then
         build_user=$(resolve_build_user || true)
         if [[ -z "$build_user" ]]; then
@@ -313,9 +581,12 @@ if [[ -n "$orphans" ]] || [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output"
             fi
         fi
 
-        has_rebuild_output=0
-        [[ -n "$rebuild_output" ]] && has_rebuild_output=1
-        export num_packages has_rebuild_output
+        non_official_broken_count="${#non_official_broken_pkgs[@]}"
+        official_broken_list=""
+        if [[ ${#official_broken_pkgs[@]} -gt 0 ]]; then
+            official_broken_list="${official_broken_pkgs[*]}"
+        fi
+        export num_packages non_official_broken_count official_broken_list
         export -f resolve_build_user build_anneal_helper_cmd wait_for_pacman_db_unlock is_builddep_or_toolchain
 
         flock_rc=0
@@ -329,31 +600,62 @@ if [[ -n "$orphans" ]] || [[ "$num_packages" -gt 0 ]] || [[ -n "$rebuild_output"
             # Short sleep to let the user'\''s shell prompt restore
             sleep 0.5
 
+            export REBUILD_CHECK_ACTIVE=1
+
             # 1. Launch rebuilds before orphan cleanup so build-deps/toolchains remain intact during rebuilds
-            if [[ "$num_packages" -gt 0 ]] || [[ "$has_rebuild_output" -eq 1 ]]; then
+            build_user=""
+            if [[ "$EUID" -eq 0 ]]; then
+                build_user=$(resolve_build_user || true)
+                if [[ -n "$build_user" ]]; then
+                    build_home=$(getent passwd "$build_user" 2>/dev/null | cut -d: -f6 || true)
+                    export PATH="/usr/local/bin:/usr/bin:${PATH}"
+                    if [[ -n "$build_home" && -d "${build_home}/.local/bin" ]]; then
+                        export PATH="${build_home}/.local/bin:${PATH}"
+                    fi
+                fi
+            fi
+
+            if [[ "$num_packages" -gt 0 ]] || [[ "$non_official_broken_count" -gt 0 ]]; then
                 if [[ "$EUID" -eq 0 ]]; then
-                    build_user=$(resolve_build_user || true)
                     if [[ -z "$build_user" ]]; then
                         echo "[rebuild-check] Error: Refusing to run '\''anneal rebuild'\'' as root because no non-root build user could be resolved." >&2
                     else
-                        build_home=$(getent passwd "$build_user" 2>/dev/null | cut -d: -f6 || true)
-                        export PATH="/usr/local/bin:/usr/bin:${PATH}"
-                        if [[ -n "$build_home" && -d "${build_home}/.local/bin" ]]; then
-                            export PATH="${build_home}/.local/bin:${PATH}"
-                        fi
                         helper_cmd=$(build_anneal_helper_cmd "$build_user" || true)
                         if [[ -n "$helper_cmd" ]]; then
                             echo -e "\n[rebuild-check] Launching '\''anneal rebuild --force --checkrebuild --cmd \"$helper_cmd\" -- --noconfirm'\''..."
                             anneal rebuild --force --checkrebuild --cmd "$helper_cmd" -- --noconfirm
                         else
                             echo -e "\n[rebuild-check] Launching '\''anneal rebuild --force --checkrebuild -- --noconfirm'\'' as '\''$build_user'\''..."
-                            runuser -u "$build_user" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME \
+                            runuser -u "$build_user" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME REBUILD_CHECK_ACTIVE=1 \
                                 anneal rebuild --force --checkrebuild -- --noconfirm
                         fi
                     fi
                 else
                     echo -e "\n[rebuild-check] Launching '\''anneal rebuild --force --checkrebuild -- --noconfirm'\''..."
                     anneal rebuild --force --checkrebuild -- --noconfirm
+                fi
+            fi
+
+            if [[ -n "$official_broken_list" ]]; then
+                read -r -a official_pkgs <<< "$official_broken_list"
+                official_cmd=$(command -v paru-wrapper 2>/dev/null || command -v paru 2>/dev/null || true)
+                if [[ -z "$official_cmd" ]]; then
+                    echo "[rebuild-check] Error: Neither paru-wrapper nor paru found to rebuild official packages (${official_pkgs[*]})." >&2
+                elif ! wait_for_pacman_db_unlock "${REBUILD_CHECK_DB_LOCK_TIMEOUT:-30}"; then
+                    echo "[rebuild-check] Skipping official package rebuilds because pacman db lock did not clear." >&2
+                elif [[ "$EUID" -eq 0 ]]; then
+                    if [[ -z "$build_user" ]]; then
+                        echo "[rebuild-check] Error: Refusing to rebuild official packages as root because no non-root build user could be resolved." >&2
+                    else
+                        echo -e "\n[rebuild-check] Rebuilding broken official package(s) as '\''$build_user'\'': ${official_pkgs[*]}"
+                        runuser -u "$build_user" -- env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME \
+                            REBUILD_CHECK_ACTIVE=1 "$official_cmd" -S --rebuild --noconfirm -- "${official_pkgs[@]}" || \
+                            echo "[rebuild-check] Warning: Official package rebuild failed (exit $?)." >&2
+                    fi
+                else
+                    echo -e "\n[rebuild-check] Rebuilding broken official package(s): ${official_pkgs[*]}"
+                    REBUILD_CHECK_ACTIVE=1 "$official_cmd" -S --rebuild --noconfirm -- "${official_pkgs[@]}" || \
+                        echo "[rebuild-check] Warning: Official package rebuild failed (exit $?)." >&2
                 fi
             fi
 
